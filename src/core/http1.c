@@ -442,8 +442,16 @@ int httpmorph_recv_http_response(SSL *ssl, int sockfd, httpmorph_response_t *res
         return 0;
     }
 
+    /* Hard ceiling for HTTP/1.1 response bodies (100 MiB) */
+    const size_t max_body_size = 100UL * 1024UL * 1024UL;
+
+    /* Reject declared Content-Length bodies above the cap instead of falling through */
+    if (content_length >= max_body_size) {
+        return HTTPMORPH_ERROR_MEMORY;
+    }
+
     /* Allocate body buffer and read based on Content-Length if known */
-    if (content_length > 0 && content_length < 100 * 1024 * 1024) {
+    if (content_length > 0) {
         /* Known content length - pre-allocate exact size */
         if (response->body_capacity < content_length) {
             if (!realloc_body_buffer(response, content_length, body_received)) {
@@ -544,6 +552,12 @@ int httpmorph_recv_http_response(SSL *ssl, int sockfd, httpmorph_response_t *res
                             data_to_copy = chunk_size - chunk_received;
                         }
 
+                        /* Enforce hard cap on chunked response bodies */
+                        if (data_to_copy > max_body_size ||
+                            body_received > max_body_size - data_to_copy) {
+                            return HTTPMORPH_ERROR_MEMORY;
+                        }
+
                         /* Ensure response body has enough space BEFORE copying */
                         if (body_received + data_to_copy > response->body_capacity) {
                             /* Check for integer overflow before doubling */
@@ -554,6 +568,9 @@ int httpmorph_recv_http_response(SSL *ssl, int sockfd, httpmorph_response_t *res
                                 break;
                             }
                             size_t new_capacity = sum * 2;
+                            if (new_capacity > max_body_size) {
+                                new_capacity = max_body_size;
+                            }
                             if (!realloc_body_buffer(response, new_capacity, body_received)) {
                                 last_chunk = true;
                                 break;
@@ -603,13 +620,23 @@ int httpmorph_recv_http_response(SSL *ssl, int sockfd, httpmorph_response_t *res
 
             /* Expand buffer if needed */
             if (body_received > response->body_capacity - 2048) {
+                /* Enforce hard cap on read-until-EOF response bodies */
+                if (response->body_capacity >= max_body_size) {
+                    return HTTPMORPH_ERROR_MEMORY;
+                }
                 /* Check for integer overflow before doubling */
                 if (response->body_capacity > SIZE_MAX / 2) {
                     /* Would overflow - stop reading */
                     break;
                 }
                 size_t new_capacity = response->body_capacity * 2;
+                if (new_capacity > max_body_size) {
+                    new_capacity = max_body_size;
+                }
                 if (!realloc_body_buffer(response, new_capacity, body_received)) break;
+            }
+            if (body_received >= max_body_size) {
+                return HTTPMORPH_ERROR_MEMORY;
             }
         }
     }

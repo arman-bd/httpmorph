@@ -6,16 +6,37 @@
 #include "buffer_pool.h"
 #include <zlib.h>
 
+/* Cap decompressed response bodies to match HTTP/1.1's 100 MiB body limit. */
+#define HTTPMORPH_MAX_DECOMPRESSED_SIZE (100UL * 1024UL * 1024UL)
+
+static void release_decompressed_buffer(httpmorph_response_t *response,
+                                        uint8_t *buf, size_t actual_size) {
+    if (!buf) {
+        return;
+    }
+    if (response && response->_buffer_pool) {
+        buffer_pool_put((httpmorph_buffer_pool_t*)response->_buffer_pool,
+                        buf, actual_size);
+    } else {
+        free(buf);
+    }
+}
+
 /**
  * Internal helper to decompress data using zlib
  */
 static int decompress_zlib(httpmorph_response_t *response, int windowBits) {
-    if (!response || !response->body || response->body_len == 0) {
+    if (!response || !response->body) {
         return -1;
     }
+    if (response->body_len == 0) {
+        return 0;
+    }
 
-    /* Allocate decompressed buffer (assume 10x compression ratio) */
-    size_t decompressed_capacity = response->body_len * 10;
+    /* Allocate decompressed buffer (assume 10x compression ratio, capped) */
+    size_t decompressed_capacity = (response->body_len > HTTPMORPH_MAX_DECOMPRESSED_SIZE / 10)
+        ? HTTPMORPH_MAX_DECOMPRESSED_SIZE
+        : response->body_len * 10;
     if (decompressed_capacity < 16384) decompressed_capacity = 16384;
 
     /* Get buffer from pool if available, otherwise malloc */
@@ -43,7 +64,7 @@ static int decompress_zlib(httpmorph_response_t *response, int windowBits) {
 
     int ret = inflateInit2(&stream, windowBits);
     if (ret != Z_OK) {
-        free(decompressed);
+        release_decompressed_buffer(response, decompressed, decompressed_actual_size);
         return -1;
     }
 
@@ -52,20 +73,25 @@ static int decompress_zlib(httpmorph_response_t *response, int windowBits) {
 
     /* Handle need for more output space */
     while (ret == Z_BUF_ERROR || ret == Z_OK) {
-        /* Check for integer overflow before doubling */
-        if (decompressed_capacity > SIZE_MAX / 2) {
-            /* Would overflow - fail decompression */
-            inflateEnd(&stream);
-            if (response->_buffer_pool) {
-                buffer_pool_put((httpmorph_buffer_pool_t*)response->_buffer_pool,
-                              decompressed, decompressed_actual_size);
-            } else {
-                free(decompressed);
-            }
-            return -1;
+        /*
+         * If zlib left unused output space, it cannot make further progress
+         * (e.g. truncated or corrupt input with avail_in == 0). Growing the
+         * output buffer would loop until OOM.
+         */
+        if (stream.avail_out > 0) {
+            break;
+        }
+
+        /* Enforce hard ceiling to prevent decompression bombs and uInt overflow */
+        if (decompressed_capacity >= HTTPMORPH_MAX_DECOMPRESSED_SIZE) {
+            break;
         }
 
         size_t new_capacity = decompressed_capacity * 2;
+        if (new_capacity > HTTPMORPH_MAX_DECOMPRESSED_SIZE) {
+            new_capacity = HTTPMORPH_MAX_DECOMPRESSED_SIZE;
+        }
+
         size_t new_actual_size = 0;
         uint8_t *new_decompressed = NULL;
 
@@ -74,8 +100,8 @@ static int decompress_zlib(httpmorph_response_t *response, int windowBits) {
             new_decompressed = buffer_pool_get((httpmorph_buffer_pool_t*)response->_buffer_pool,
                                               new_capacity, &new_actual_size);
             if (new_decompressed) {
-                /* Copy existing data to new buffer */
-                memcpy(new_decompressed, decompressed, decompressed_capacity);
+                /* Copy only bytes actually written by zlib */
+                memcpy(new_decompressed, decompressed, stream.total_out);
                 /* Return old buffer to pool */
                 buffer_pool_put((httpmorph_buffer_pool_t*)response->_buffer_pool,
                               decompressed, decompressed_actual_size);
@@ -87,20 +113,14 @@ static int decompress_zlib(httpmorph_response_t *response, int windowBits) {
 
         if (!new_decompressed) {
             inflateEnd(&stream);
-            /* Return buffer to pool or free */
-            if (response->_buffer_pool) {
-                buffer_pool_put((httpmorph_buffer_pool_t*)response->_buffer_pool,
-                              decompressed, decompressed_actual_size);
-            } else {
-                free(decompressed);
-            }
+            release_decompressed_buffer(response, decompressed, decompressed_actual_size);
             return -1;
         }
 
         decompressed = new_decompressed;
         decompressed_actual_size = new_actual_size;
-        stream.next_out = decompressed + decompressed_capacity;
-        stream.avail_out = (uInt)(new_capacity - decompressed_capacity);
+        stream.next_out = decompressed + stream.total_out;
+        stream.avail_out = (uInt)(new_capacity - stream.total_out);
         decompressed_capacity = new_capacity;
 
         ret = inflate(&stream, Z_FINISH);
@@ -108,13 +128,7 @@ static int decompress_zlib(httpmorph_response_t *response, int windowBits) {
 
     if (ret != Z_STREAM_END) {
         inflateEnd(&stream);
-        /* Return buffer to pool or free */
-        if (response->_buffer_pool) {
-            buffer_pool_put((httpmorph_buffer_pool_t*)response->_buffer_pool,
-                          decompressed, decompressed_actual_size);
-        } else {
-            free(decompressed);
-        }
+        release_decompressed_buffer(response, decompressed, decompressed_actual_size);
         return -1;
     }
 
@@ -122,15 +136,7 @@ static int decompress_zlib(httpmorph_response_t *response, int windowBits) {
     inflateEnd(&stream);
 
     /* Replace compressed body with decompressed */
-    /* Return old buffer to pool if available, otherwise free */
-    if (response->body) {
-        if (response->_buffer_pool) {
-            buffer_pool_put((httpmorph_buffer_pool_t*)response->_buffer_pool,
-                          response->body, response->_body_actual_size);
-        } else {
-            free(response->body);
-        }
-    }
+    release_decompressed_buffer(response, response->body, response->_body_actual_size);
 
     response->body = decompressed;
     response->body_len = decompressed_size;
@@ -144,8 +150,11 @@ static int decompress_zlib(httpmorph_response_t *response, int windowBits) {
  * Decompress gzip-compressed response body
  */
 int httpmorph_decompress_gzip(httpmorph_response_t *response) {
-    if (!response || !response->body || response->body_len == 0) {
+    if (!response || !response->body) {
         return -1;
+    }
+    if (response->body_len == 0) {
+        return 0;
     }
 
     /* Check if body is gzip-compressed (starts with 0x1f 0x8b) */
@@ -163,8 +172,11 @@ int httpmorph_decompress_gzip(httpmorph_response_t *response) {
  * Decompress deflate-compressed response body
  */
 int httpmorph_decompress_deflate(httpmorph_response_t *response) {
-    if (!response || !response->body || response->body_len == 0) {
+    if (!response || !response->body) {
         return -1;
+    }
+    if (response->body_len == 0) {
+        return 0;
     }
 
     /* Try raw deflate first (windowBits=-15) */
