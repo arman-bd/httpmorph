@@ -131,6 +131,9 @@ static int http2_on_header_callback(nghttp2_session *session,
     return 0;
 }
 
+/* Hard ceiling for HTTP/2 response bodies (100 MiB) */
+#define HTTPMORPH_MAX_HTTP2_BODY_SIZE (100UL * 1024UL * 1024UL)
+
 /* Helper: Called when DATA frame is received */
 static int http2_on_data_chunk_recv_callback(nghttp2_session *session, uint8_t flags,
                                                int32_t stream_id, const uint8_t *data,
@@ -146,18 +149,18 @@ static int http2_on_data_chunk_recv_callback(nghttp2_session *session, uint8_t f
         return NGHTTP2_ERR_CALLBACK_FAILURE;
     }
 
+    /* Enforce hard body cap before checking capacity or reallocating */
+    if (len > HTTPMORPH_MAX_HTTP2_BODY_SIZE ||
+        stream_data->data_len > HTTPMORPH_MAX_HTTP2_BODY_SIZE - len) {
+        return NGHTTP2_ERR_CALLBACK_FAILURE;
+    }
+
     /* Expand buffer if needed */
-    if (stream_data->data_len + len > stream_data->data_capacity) {
-        /* Calculate sum first to check for overflow */
-        size_t sum = stream_data->data_len + len;
-
-        /* Check for integer overflow before doubling */
-        if (sum > SIZE_MAX / 2) {
-            /* Would overflow - either use SIZE_MAX or fail */
-            return NGHTTP2_ERR_CALLBACK_FAILURE;
-        }
-
-        size_t new_capacity = sum * 2;
+    size_t sum = stream_data->data_len + len;
+    if (sum > stream_data->data_capacity) {
+        size_t new_capacity = (sum > HTTPMORPH_MAX_HTTP2_BODY_SIZE / 2)
+            ? HTTPMORPH_MAX_HTTP2_BODY_SIZE
+            : sum * 2;
         uint8_t *new_buf = realloc(stream_data->data_buf, new_capacity);
         if (!new_buf) return NGHTTP2_ERR_CALLBACK_FAILURE;
         stream_data->data_buf = new_buf;

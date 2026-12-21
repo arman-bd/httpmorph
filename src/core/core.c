@@ -409,24 +409,19 @@ httpmorph_response_t* httpmorph_request_execute(
 http2_done:
 #endif
 
-    /* 5. Decompress gzip if Content-Encoding: gzip or body starts with gzip magic bytes */
-    {
+    /* 5. Decompress response body based on Content-Encoding (or gzip magic bytes) */
+    if (response->error == HTTPMORPH_OK || response->error == 0) {
         const char *content_encoding = httpmorph_response_get_header(response, "Content-Encoding");
-        bool should_decompress = false;
-
-    if (content_encoding && strstr(content_encoding, "gzip")) {
-        should_decompress = true;
-    }
-
-    /* Also check for gzip magic bytes (0x1f 0x8b) */
-    if (!should_decompress && response->body_len >= 2 &&
-        response->body[0] == 0x1f && response->body[1] == 0x8b) {
-        should_decompress = true;
-    }
-
-    if (should_decompress) {
-        httpmorph_decompress_gzip(response);
-    }
+        if (content_encoding && content_encoding[0] != '\0') {
+            if (httpmorph_auto_decompress(response) != 0) {
+                response->error = HTTPMORPH_ERROR_PROTOCOL;
+                response->error_message = strdup("Failed to decompress response body");
+            }
+        } else if (response->body_len >= 2 &&
+                   response->body[0] == 0x1f && response->body[1] == 0x8b) {
+            /* Fallback for responses that omit Content-Encoding */
+            httpmorph_decompress_gzip(response);
+        }
 
         /* 6. Check if total time exceeded timeout (only if no error yet) */
         if (response->error == HTTPMORPH_OK || response->error == 0) {
@@ -553,11 +548,6 @@ cleanup:
     free(path);
     free(proxy_user);
     free(proxy_pass);
-
-    /* Automatically decompress response body if compressed */
-    if (response->error == HTTPMORPH_OK) {
-        httpmorph_auto_decompress(response);
-    }
 
     response->total_time_us = httpmorph_get_time_us() - start_time;
 
